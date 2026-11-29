@@ -1,7 +1,9 @@
 """Движок диктовки без интерфейса: клавиша → запись → распознавание → вставка. Меню и иконка (app.py) только показывают состояние."""
 from __future__ import annotations
 
+import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -21,23 +23,29 @@ from spoke.hotkey import LOCKED, HoldGate
 from spoke.keys import KeyListener, Shortcut
 from spoke.recorder import Recorder
 from spoke.streaming import StreamSession
-from spoke.text_field import EditableField
+from spoke.text_field import EditableField, frontmost_app, preceding_character
 from spoke.transcribe import SAMPLE_RATE, is_silence
 
 logger = logging.getLogger("spoke")
 IDLE, LOADING, RECORDING, WORKING = "idle", "loading", "recording", "working"
+DIAGNOSTICS_LIMIT = 2_000_000
 
 
 class Engine:
     def __init__(self, config: Config, notify=lambda title, text: None, recorder=None, transcriber=None, paste=inject.paste_text,
-                 history_path: Path | None = None, recovery_file: Path | None = None):
+                 history_path: Path | None = None, recovery_file: Path | None = None,
+                 diagnostics_path: Path | None = None):
         self.config, self.notify, self.paste = config, notify, paste
         self.recovery_file = recovery_file
+        self._diagnostics_path = diagnostics_path
+        self._diagnostics_lock = threading.Lock()
         self.recorder = recorder or Recorder(config.max_seconds, recovery_file)
         self.cleanup = Cleanup() if transcriber is None else None
         if self.cleanup is not None:
             self.cleanup.enabled = config.dictation_mode == "local"
         self.transcriber = transcriber if transcriber is not None else AppleTranscriber(self.cleanup)
+        if diagnostics_path is not None and transcriber is None:
+            self.transcriber.audit = self._audit
         self._state_lock = threading.RLock()
         self._wake = threading.Event()
         self._recording_token = None
@@ -55,12 +63,29 @@ class Engine:
         self.formatting_field = False
         self.field_formatted_at: float | None = None
         self.recording_since = 0.0
-        self._last_paste_at: float | None = None
         self._jobs: queue.Queue = queue.Queue()
         self.capturing_shortcut = False
         self.gate = self._make_gate()
         self._listener = None
+        self._audit("session.started")
         threading.Thread(target=self._worker, daemon=True).start()
+
+    def _audit(self, event: str, **details) -> None:
+        path = self._diagnostics_path
+        if path is None or not self.config.dictation_diagnostics:
+            return
+        line = json.dumps({"time": time.time(), "event": event, **details}, ensure_ascii=False) + "\n"
+        try:
+            with self._diagnostics_lock:
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if path.exists() and path.stat().st_size > DIAGNOSTICS_LIMIT:
+                    path.replace(path.with_suffix(path.suffix + ".1"))
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as log:
+                    os.fchmod(log.fileno(), 0o600)
+                    log.write(line)
+        except OSError:
+            logger.warning("Не удалось сохранить диагностику диктовки")
 
     @property
     def state(self):
@@ -84,7 +109,7 @@ class Engine:
         target = "shortcut" if self.config.hotkey.startswith("key:") else self.config.hotkey
         on_lock = self._start_locked if target != "shortcut" or Shortcut.parse(self.config.hotkey).is_modifier else None
         return HoldGate(target, self.config.hold_ms, self._start, self._stop, self._cancel, on_lock=on_lock,
-                        double_tap_ms=self.config.double_tap_ms,
+                        double_tap_ms=self.config.double_tap_ms, on_interrupt=self._interrupt,
                         on_reformat=self._start_field_formatting if on_lock else None)
 
     def reload_hotkey(self) -> None:
@@ -111,12 +136,14 @@ class Engine:
                 self._wake.set()
         self._listener = KeyListener(partial(dispatch, "key_down"), partial(dispatch, "key_up"),
                                      shortcut=shortcut, gate_state=lambda: self.gate.state,
-                                     suspended=lambda: self.capturing_shortcut, on_suspend=self._make_fresh_gate)
+                                     suspended=lambda: self.capturing_shortcut, on_suspend=self._make_fresh_gate,
+                                     on_paste=lambda: self._jobs.put(self._paste_last_shortcut))
         self._listener.start()
 
     def _make_fresh_gate(self) -> None:
         self._cancel()
         self.gate = self._make_gate()
+        self._wake.set()
 
     def resize_history(self) -> None:
         self.history = deque(self.history, maxlen=max(1, self.config.history_size))
@@ -156,11 +183,16 @@ class Engine:
             return
         try:
             audio = np.fromfile(path, dtype="<i2").astype(np.float32) / 32767
-            if len(audio) >= self.config.min_seconds * SAMPLE_RATE and not is_silence(audio, self.config.silence_rms):
+            if len(audio) >= self.config.min_seconds * SAMPLE_RATE:
+                if not self._cloud_enabled and is_silence(audio, self.config.silence_rms):
+                    path.unlink(missing_ok=True)
+                    return
                 text = self._transcribe(audio)
                 if not text:
+                    path.unlink(missing_ok=True)
                     return
                 self._remember(text)
+                self._audit("dictation.recovered", text=text)
                 self.notify("Spoke", f"Восстановлена несохранённая диктовка ({len(text)} символов): она в истории.")
             path.unlink(missing_ok=True)
         except Exception:
@@ -174,14 +206,24 @@ class Engine:
 
     def _at_limit(self, token):
         with self._state_lock:
-            if self._recording_token is token and self.state == RECORDING:
-                self.gate.release_lock()
-                self._stop()
-                self.notify("Spoke", "Достигнут предел длительности. Обрабатываю запись.")
+            current = self._recording_token is token and self.state == RECORDING
+        if current:
+            self.gate.release_lock()
+            self._stop()
+            self.notify("Spoke", "Достигнут предел длительности. Обрабатываю запись.")
+
+    def _busy_notice(self) -> None:
+        message = ("Spoke ещё запускается. Подождите пару секунд." if self.state == LOADING
+                   else "Spoke ещё обрабатывает предыдущую диктовку. Новая запись не началась.")
+        logger.info("Нажатие клавиши пропущено: состояние %s", self.state)
+        self._audit("dictation.busy", reason=self.state)
+        self.notify("Spoke", message)
 
     def _start(self) -> None:
         with self._state_lock:
             if self.state != IDLE:
+                if self.state in (LOADING, WORKING):
+                    self._busy_notice()
                 return
             keys = None
             if self._cloud_enabled:
@@ -208,7 +250,8 @@ class Engine:
             self.recording_since = time.monotonic()
             sounds.play(sounds.START, self.config.sounds)
             if keys is not None:
-                self._session = CloudSession(keys, self.config.vocabulary, self.recorder.snapshot_from, self.notify).start()
+                self._session = CloudSession(keys, self.config.vocabulary, self.recorder.snapshot_from, self.notify,
+                                             audit=self._audit).start()
             elif self.config.streaming and hasattr(self.recorder, "snapshot_from"):
                 c = self.config
                 self._session = StreamSession(self.recorder, self.transcriber, tuple(c.vocabulary), c.chunk_min_seconds,
@@ -235,8 +278,17 @@ class Engine:
         with self._state_lock:
             self._cancel_recording()
 
+    def _interrupt(self) -> None:
+        with self._state_lock:
+            if self.state != RECORDING:
+                return
+            self._cancel_recording()
+        logger.info("Запись отменена: во время записи нажата другая клавиша")
+        self.notify("Spoke", "Запись отменена: во время записи нажата другая клавиша.")
+
     def _cancel_recording(self):
         if self.state == RECORDING:
+            self._audit("dictation.cancelled")
             if self._session is not None:
                 self._session.cancel()
                 self._session = None
@@ -268,7 +320,7 @@ class Engine:
         self.state = WORKING
         sounds.play(sounds.STOP, self.config.sounds)
         session, self._session = self._session, None
-        self._jobs.put(partial(self.process, audio, session))
+        self._jobs.put(partial(self.process, audio, session, target=frontmost_app()))
 
     def _start_field_formatting(self) -> None:
         with self._state_lock:
@@ -286,22 +338,31 @@ class Engine:
     def _format_focused_field(self) -> None:
         field = None
         started = time.monotonic()
+        stage = "capture"
         try:
             field = EditableField.capture()
             captured = time.monotonic()
+            self._audit("field.input", text=field.text)
             if len(field.text) > 20_000:
                 raise RuntimeError("Для одной правки выберите поле до 20 000 символов.")
-            edited = format_field(field.text, tuple(self.config.vocabulary))
+            audit_options = {"audit": self._audit} if self.config.dictation_diagnostics else {}
+            stage = "haiku"
+            edited = format_field(field.text, tuple(self.config.vocabulary), **audit_options)
             formatted = time.monotonic()
-            if field.replace(edited):
+            stage = "replace"
+            changed = field.replace(edited)
+            self._audit("field.result", text=edited, changed=changed)
+            if changed:
                 self.field_formatted_at = time.monotonic()
             logger.info("Оформление поля: чтение %.2f с, модель %.2f с, замена и проверка %.2f с",
                         captured - started, formatted - captured, time.monotonic() - formatted)
         except RuntimeError as error:
+            self._audit("field.error", error=type(error).__name__, stage=stage)
             self.last_error = str(error)
             logger.info("Оформление поля остановлено: %s", self.last_error)
             self.notify("Spoke", self.last_error)
-        except Exception:
+        except Exception as error:
+            self._audit("field.error", error=type(error).__name__, stage=stage)
             logger.warning("Не удалось оформить текст поля")
             self.last_error = "Не удалось оформить текст поля. Исходный текст сохранён."
             self.notify("Spoke", self.last_error)
@@ -347,13 +408,62 @@ class Engine:
         if index >= len(self.history):
             return False
         text = self.history[index]
-        threading.Timer(0.3, self.paste, args=(text, self.config.restore_clipboard, False)).start()
+        threading.Timer(0.3, self._jobs.put, args=(partial(self._deliver, text, "history"),)).start()
+        return True
+
+    def _paste_last_shortcut(self) -> None:
+        with self._state_lock:
+            ready = self.state == IDLE
+            text = self.history[0] if ready and self.history else ""
+        if not ready:
+            self._busy_notice()
+        elif not text:
+            self.notify("Spoke", "История пуста: вставлять нечего.")
+        else:
+            self._deliver(text, "shortcut")
+
+    def _deliver(self, text: str, source: str, target: dict | None = None) -> bool:
+        started = time.monotonic()
+        at_paste = frontmost_app()
+        try:
+            outcome = self.paste(text, self.config.restore_clipboard, False) or {}
+        except Exception as error:
+            self._audit("paste.error", source=source, error=type(error).__name__, target=target, app=at_paste)
+            logger.warning("Вставка не удалась (%s, %s): %s", source, at_paste.get("bundle"), error,
+                           exc_info=not isinstance(error, inject.PasteError))
+            self.last_error = str(error) if isinstance(error, inject.PasteError) else f"вставка не удалась: {error}"
+            self.notify("Spoke", f"{self.last_error} Текст сохранён в истории.")
+            sounds.play(sounds.ERROR, self.config.sounds)
+            return False
+        result = outcome.get("result", "unverified")
+        self._audit("dictation.paste", text=text, source=source, target=target, app=at_paste,
+                    seconds=round(time.monotonic() - started, 3), **outcome)
+        logger.info("Вставка (%s) в %s: %s за %.2f с", source, at_paste.get("bundle"), result,
+                    time.monotonic() - started)
+        if result == "unclaimed":
+            self.last_error = "Приложение не приняло вставку."
+            self.notify("Spoke", "Приложение не забрало текст. Он в буфере обмена: вставьте его ⌘V.")
+            return False
         return True
 
     def _joined(self, text: str) -> str:
-        recent = self._last_paste_at is not None and time.monotonic() - self._last_paste_at <= self.config.join_window_seconds
-        if self.config.auto_space and recent and not self.config.trailing_space and not text[0].isspace():
-            return " " + text
+        if self.config.auto_space and not self.config.trailing_space and not text[0].isspace():
+            try:
+                previous = preceding_character()
+            except Exception:
+                logger.debug("Не удалось проверить позицию курсора")
+                previous = None
+            add_space = bool(previous and not previous.isspace() and previous not in "([{«"
+                             and text[0] not in ",.;:!?…)]}»")
+            if previous is None:
+                context = "unavailable"
+            elif not previous:
+                context = "start"
+            else:
+                context = "space" if previous.isspace() else "text"
+            self._audit("dictation.spacing", added=add_space, context=context)
+            if add_space:
+                return " " + text
         return text
 
     @property
@@ -362,37 +472,53 @@ class Engine:
 
     def _transcribe(self, audio) -> str:
         if self._cloud_enabled:
-            session = CloudSession(CloudKeys.read(), self.config.vocabulary, lambda offset: audio[offset:], self.notify)
+            session = CloudSession(CloudKeys.read(), self.config.vocabulary, lambda offset: audio[offset:],
+                                   self.notify, audit=self._audit)
             return session.start().finish(audio)
         return self.transcriber.transcribe(audio, self.config.vocabulary)
 
-    def process(self, audio, session: StreamSession | CloudSession | None = None) -> str:
+    def process(self, audio, session: StreamSession | CloudSession | None = None, target: dict | None = None) -> str:
         """Звук → текст → вставка. Возвращает вставленный текст (пустая строка, если нечего вставлять).
         С потоковой сессией большая часть речи уже распознана: остаётся хвост."""
         started = time.monotonic()
         seconds = len(audio) / SAMPLE_RATE
-        text, used = "", False
+        text, used, delivered = "", False, True
+        short = seconds < self.config.min_seconds
+        reason = "too_short" if short else None
         try:
-            if seconds >= self.config.min_seconds and not is_silence(audio, self.config.silence_rms):
+            if not short and (session is not None or not is_silence(audio, self.config.silence_rms)):
                 used = True
                 text = session.finish(audio) if session is not None else self._transcribe(audio)
                 if text:
                     self._remember(text)
-                    self.paste(self._joined(text), self.config.restore_clipboard, self.config.trailing_space)
-                    self._last_paste_at = time.monotonic()
+                    self._discard_journal()
+                    inserted = self._joined(text)
+                    if self.config.trailing_space:
+                        inserted = inserted.rstrip(" \t") + " "
+                    delivered = self._deliver(inserted, "dictation", target)
+                else:
+                    reason = "empty_transcript"
+            elif not short:
+                reason = "below_silence_threshold"
         except Exception as error:
+            self._audit("dictation.error", text=text, seconds=seconds, error=type(error).__name__)
             text = ""
             self.last_error = str(error)
             logger.exception("Ошибка диктовки")
             self.notify("Spoke", f"Не получилось: {error}")
             sounds.play(sounds.ERROR, self.config.sounds)
         else:
-            self.last_text, self.last_seconds, self.last_error = text, time.monotonic() - started, ""
-            if text or not used:
+            self._audit("dictation.result", text=text, seconds=seconds, recognized=used, reason=reason, delivered=delivered)
+            self.last_text, self.last_seconds = text, time.monotonic() - started
+            if delivered:
+                self.last_error = ""
+            if short:
                 self._discard_journal()
+            elif not text and self.recovery_file is not None:
+                self.notify("Spoke", "Текст не распознан. Запись оставлена в папке восстановления Spoke.")
             logger.info("записано %.1f с, обработано за %.1f с, символов %d", seconds, self.last_seconds, len(text))
         finally:
             if session is not None and not used:
                 session.cancel()
             self.state = IDLE
-        return text
+        return text if delivered else ""

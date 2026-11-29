@@ -1,7 +1,10 @@
 """Разрешения macOS: «Универсальный доступ» (вставка), «Мониторинг ввода» (глобальная клавиша). Микрофон macOS спросит сам при первой записи."""
 from __future__ import annotations
 
+import logging
 import subprocess
+
+logger = logging.getLogger("spoke")
 
 ACCESSIBILITY_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 INPUT_MONITORING_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
@@ -12,7 +15,8 @@ def accessibility_granted(prompt: bool = False) -> bool:
         from ApplicationServices import AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
         return bool(AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: prompt}))
     except Exception:
-        return True
+        logger.exception("Не удалось проверить разрешение «Универсальный доступ»")
+        return False
 
 
 def input_monitoring_granted(prompt: bool = False) -> bool:
@@ -24,7 +28,8 @@ def input_monitoring_granted(prompt: bool = False) -> bool:
             Quartz.CGRequestListenEventAccess()
         return False
     except Exception:
-        return True
+        logger.exception("Не удалось проверить разрешение «Мониторинг ввода»")
+        return False
 
 
 def all_granted() -> bool:

@@ -2,9 +2,38 @@ import sys
 from types import SimpleNamespace
 
 from spoke.hotkey import HoldGate
-from spoke.keys import FLAGS_CHANGED, KEY_DOWN, KEY_UP, KeyListener, Shortcut, classify, valid_shortcut
+from spoke.keys import FLAGS_CHANGED, KEY_DOWN, KEY_UP, KeyListener, PasteChord, Shortcut, classify, valid_shortcut
 
 CTRL = 0x40000
+
+
+def test_paste_chord_fires_when_control_is_released_with_command_held():
+    cmd = 0x100000
+    chord = PasteChord()
+    assert chord.update(FLAGS_CHANGED, 55, cmd, True) is None
+    for control in (59, 62):
+        assert chord.update(FLAGS_CHANGED, control, cmd | CTRL, True) == "waiting"
+        assert chord.update(FLAGS_CHANGED, control, cmd, True) == "paste"
+    assert chord.update(FLAGS_CHANGED, 55, 0, True) is None
+
+    assert chord.update(FLAGS_CHANGED, 59, CTRL, True) is None
+    assert chord.update(FLAGS_CHANGED, 55, cmd | CTRL, True) is None
+    assert chord.update(FLAGS_CHANGED, 59, cmd, True) is None
+    assert chord.update(FLAGS_CHANGED, 59, cmd | CTRL, False) is None
+
+
+def test_paste_chord_ignores_system_shortcuts_and_recovers_from_lost_key_up():
+    cmd = 0x100000
+    chord = PasteChord()
+    assert chord.update(FLAGS_CHANGED, 59, cmd | CTRL, True) == "waiting"
+    assert chord.update(KEY_DOWN, 12, cmd | CTRL, True) is None
+    assert chord.update(FLAGS_CHANGED, 59, cmd, True) is None
+    assert chord.update(FLAGS_CHANGED, 59, cmd | CTRL | 0x20000, True) is None
+    chord.update(KEY_DOWN, 3, cmd, True)
+    assert chord.update(FLAGS_CHANGED, 59, cmd | CTRL, True) is None
+    chord.update(FLAGS_CHANGED, 55, 0, True)
+    assert chord.update(FLAGS_CHANGED, 59, cmd | CTRL, True) == "waiting"
+    assert chord.update(FLAGS_CHANGED, 59, cmd, True) == "paste"
 
 
 def test_modifier_press_and_release_come_from_flags():

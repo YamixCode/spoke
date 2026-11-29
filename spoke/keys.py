@@ -18,6 +18,8 @@ SIDE_MASK = sum(MODIFIER_SIDES.values())
 FUNCTION_KEYS = {64, 79, 80, 90, 96, 97, 98, 99, 100, 101, 103, 105, 106, 107, 109, 111, 113,
                  114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126}
 MODIFIERS = 0x9E0000
+PASTE_MODIFIERS = 0x140000
+CONTROL_FLAG = 0x40000
 REPLAY_MARKER = 0x53504F4B45
 
 
@@ -82,14 +84,48 @@ def classify(event_type: int, keycode: int, flags: int, autorepeat: bool = False
     return None
 
 
+class PasteChord:
+    """⌘ held, ⌃ pressed and released with no other key in between pastes the last dictation."""
+
+    def __init__(self):
+        self.armed = False
+        self.keys_down = set()
+
+    def update(self, event_type, keycode, flags, available):
+        modifiers = flags & MODIFIERS
+        if event_type == KEY_DOWN:
+            self.keys_down.add(keycode)
+            self.armed = False
+        elif event_type == KEY_UP:
+            self.keys_down.discard(keycode)
+        if not modifiers:
+            self.keys_down.clear()
+        if event_type != FLAGS_CHANGED:
+            return None
+        control = keycode in (59, 62)
+        if control and modifier_pressed(keycode, flags):
+            self.armed = available and not self.keys_down and modifiers == PASTE_MODIFIERS
+            return "waiting" if self.armed else None
+        if not self.armed:
+            return None
+        if modifiers & ~PASTE_MODIFIERS:
+            self.armed = False
+            return None
+        if control:
+            self.armed = False
+            return "paste"
+        return "waiting"
+
+
 class KeyListener:
     def __init__(self, on_down: Callable[[str], None], on_up: Callable[[str], None], shortcut=None,
-                 gate_state=lambda: "", suspended=lambda: False, on_suspend=lambda: None):
+                 gate_state=lambda: "", suspended=lambda: False, on_suspend=lambda: None, on_paste=None):
         self.on_down, self.on_up = on_down, on_up
         self.shortcut, self.gate_state, self.suspended, self.on_suspend = shortcut, gate_state, suspended, on_suspend
         self._tap = None
         self._loop = None
         self._stopped = threading.Event()
+        self.on_paste = on_paste
 
     def start(self) -> None:
         threading.Thread(target=self._run, daemon=True).start()
@@ -108,6 +144,7 @@ class KeyListener:
         shortcut = self.shortcut
         intercept = shortcut is not None and not shortcut.is_modifier
         active, pending, swallowed, was_suspended = False, None, False, False
+        paste_chord = PasteChord()
 
         def replay(proxy, event):
             Quartz.CGEventSetIntegerValueField(event, Quartz.kCGEventSourceUserData, REPLAY_MARKER)
@@ -129,6 +166,20 @@ class KeyListener:
                 return consume
             return False
 
+        def resync():
+            nonlocal active, pending
+            if self.gate_state() not in ("pending", "recording", "blocked"):
+                return
+            source = Quartz.kCGEventSourceStateHIDSystemState
+            if shortcut is not None:
+                if active and not Quartz.CGEventSourceKeyState(source, shortcut.keycode):
+                    active, pending = False, None
+                    self.on_up("shortcut")
+                return
+            for keycode, name in KEYCODES.items():
+                if keycode in MODIFIER_KEYS and not Quartz.CGEventSourceKeyState(source, keycode):
+                    self.on_up(name)
+
         def callback(proxy, event_type, event, refcon):
             nonlocal active, pending, swallowed, was_suspended
             try:
@@ -136,6 +187,8 @@ class KeyListener:
                     return event
                 if event_type in (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput):
                     Quartz.CGEventTapEnable(self._tap, True)
+                    logger.warning("macOS отключал перехват клавиш, восстанавливаю состояние")
+                    resync()
                     return event
                 if Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData) == REPLAY_MARKER:
                     return event
@@ -143,12 +196,21 @@ class KeyListener:
                 repeat = bool(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventAutorepeat))
                 flags = Quartz.CGEventGetFlags(event)
                 if self.suspended():
+                    paste_chord.armed = False
+                    paste_chord.keys_down.clear()
                     if not was_suspended:
                         release(proxy, event_type, keycode)
                         self.on_suspend()
                     was_suspended = True
                     return event
                 was_suspended = False
+                if self.on_paste is not None:
+                    chord = paste_chord.update(event_type, keycode, flags,
+                                               pending is None and self.gate_state() in ("idle", "pending", "blocked"))
+                    if chord == "paste":
+                        self.on_paste()
+                    if chord is not None:
+                        return event
                 if shortcut is not None and shortcut.is_modifier and event_type == FLAGS_CHANGED:
                     matched = shortcut.modifier_down(keycode, flags, active)
                     if matched != active:

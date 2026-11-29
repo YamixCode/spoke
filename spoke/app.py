@@ -33,10 +33,14 @@ class SpokeApp(rumps.App):
         self._preview_started = 0.0
         self._preview_mode = RECORD
         self.config = config
-        self.engine = Engine(config, notify=lambda title, text: rumps.notification(title, "", text), history_path=cfg.HISTORY_FILE, recovery_file=cfg.RECOVERY_FILE)
+        self.engine = Engine(config, notify=lambda title, text: rumps.notification(title, "", text),
+                             history_path=cfg.HISTORY_FILE, recovery_file=cfg.RECOVERY_FILE,
+                             diagnostics_path=cfg.DICTATION_LOG)
         self.status_item = rumps.MenuItem(STATUS[LOADING])
-        self.paste_last_item = rumps.MenuItem("Вставить последний текст", callback=self._paste_last)
+        self.paste_last_item = rumps.MenuItem("Вставить последний текст (удерживая ⌘, нажмите ⌃)", callback=self._paste_last)
         self.copy_last_item = rumps.MenuItem("Скопировать последний текст", callback=self._copy_last)
+        self.diagnostics_item = rumps.MenuItem("Журнал диагностики диктовки", callback=self._toggle_diagnostics)
+        self.diagnostics_item.state = config.dictation_diagnostics
         self.history_menu = rumps.MenuItem("История")
         self._history_shown: tuple | None = None
         self._refresh_history()
@@ -46,7 +50,8 @@ class SpokeApp(rumps.App):
         self._update_results = SimpleQueue()
         self._available: updater.Release | None = None
         self.menu = [self.status_item, None, self.paste_last_item, self.copy_last_item, self.history_menu, None,
-                     rumps.MenuItem("Настройки…", callback=self._open_settings, key=","), self.update_item, None,
+                     rumps.MenuItem("Настройки…", callback=self._open_settings, key=","), self.diagnostics_item,
+                     self.update_item, None,
                      rumps.MenuItem("Выйти", callback=rumps.quit_application)]
         self._timer = rumps.Timer(self._refresh, 1.0)
         self._timer.start()
@@ -305,6 +310,11 @@ class SpokeApp(rumps.App):
     def _paste_last(self, _) -> None:
         self.engine.paste_from_history(0)
 
+    def _toggle_diagnostics(self, item) -> None:
+        self.config.dictation_diagnostics = not self.config.dictation_diagnostics
+        cfg.save(self.config)
+        item.state = self.config.dictation_diagnostics
+
     def _copy_last(self, _) -> None:
         if self.engine.history:
             inject.set_clipboard(self.engine.history[0])
@@ -314,8 +324,23 @@ class SpokeApp(rumps.App):
             self.engine.paste_from_history(index)
         return handler
 
+def setup_logging() -> None:
+    """Write a rotating UTF-8 log readable only by the owner."""
+    path = Path.home() / "Library/Logs/Spoke.log"
+    if path.exists() and path.stat().st_size > 2_000_000:
+        path.replace(path.with_name(path.name + ".1"))
+    handler = logging.FileHandler(path, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
+    for private in (path, cfg.DATA_DIR / "api-usage.sqlite3"):
+        if private.exists():
+            private.chmod(0o600)
+    if cfg.DATA_DIR.exists():
+        cfg.DATA_DIR.chmod(0o700)
+
+
 def run() -> None:
-    logging.basicConfig(filename=os.path.expanduser("~/Library/Logs/Spoke.log"), level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    setup_logging()
     if (Path.home() / ".config/spoke/terminal/init.zsh").is_file():
         try:
             from spoke.terminal import install_integration

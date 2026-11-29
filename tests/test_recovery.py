@@ -54,13 +54,31 @@ def test_text_is_saved_before_paste_so_a_crashing_paste_cannot_lose_it(tmp_path)
     e.process(speech())
     assert saved == [["Привет, мир."]]
     assert HistoryStore(tmp_path / "history.jsonl").load() == ["Привет, мир."]
-    assert e.recorder.discarded == 0
+    assert e.recorder.discarded == 1
 
 
-def test_journal_is_discarded_only_after_successful_paste(tmp_path):
+def test_journal_is_discarded_once_text_is_in_history(tmp_path):
     e = engine(tmp_path)
     e.process(speech())
     assert e.recorder.discarded == 1
+
+
+def test_quiet_recording_finishes_stream_and_keeps_audio_if_result_empty(tmp_path):
+    notes = []
+    e = engine(tmp_path, notify=lambda _title, message: notes.append(message))
+    audio = np.full(SAMPLE_RATE * 120, 0.001, dtype=np.float32)
+
+    class Session:
+        def finish(self, recorded):
+            assert recorded is audio
+            return ""
+
+        def cancel(self):
+            raise AssertionError("The streaming recording must be finalized")
+
+    assert e.process(audio, Session()) == ""
+    assert e.recorder.discarded == 0
+    assert "папке восстановления" in notes[-1]
 
 
 def test_history_survives_restart_and_can_be_cleared(tmp_path):
@@ -139,3 +157,11 @@ def test_no_pynput_anywhere_in_the_application():
     root = pathlib.Path(__file__).resolve().parents[1]
     offenders = [str(path) for path in (root / "spoke").glob("*.py") if "import pynput" in path.read_text() or "from pynput" in path.read_text()]
     assert offenders == []
+
+
+def test_recovery_drops_recording_that_gives_no_text(tmp_path):
+    pending = tmp_path / "recovery.pcm"
+    (np.clip(speech(2.0), -1, 1) * 32767).astype("<i2").tofile(pending)
+    e = engine(tmp_path, transcriber=FakeTranscriber(""))
+    assert wait_until(lambda: not pending.exists())
+    assert list(e.history) == []
