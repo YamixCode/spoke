@@ -109,7 +109,6 @@ def _web_editor_text(text: str) -> str:
 
 
 def _paste_chunks(text: str, limit: int = 2500):
-    # Keep long pastes below limits that can turn them into attachments.
     start = 0
     while len(text) - start > limit:
         end = start + limit
@@ -156,7 +155,6 @@ class EditableField:
             raise RuntimeError("Поставьте курсор в текстовое поле другого приложения.")
         app = ax.AXUIElementCreateApplication(pid)
         ax.AXUIElementSetMessagingTimeout(app, 0.35)
-        # Reading the app role activates basic accessibility in Chromium.
         _read(app, ax.kAXRoleAttribute)
         element = _read(app, ax.kAXFocusedUIElementAttribute)
         for _ in range(4):
@@ -303,7 +301,6 @@ class EditableField:
                     raise RuntimeError("Веб-редактор не подтвердил вставку.")
                 before = inserted
                 caret = _read(self._element, ax.kAXSelectedTextRangeAttribute)
-            # A web editor can briefly expose pasted text before rerendering its field.
             pasted = time.monotonic()
             final = self._wait_for_change(self.text, stable_for=0.40)
             if final is None:
@@ -321,7 +318,6 @@ class EditableField:
     def _web_text_selected(self, expected: str) -> bool:
         import ApplicationServices as ax
 
-        # Chromium can omit paragraph separators from the accessibility selection.
         selection = _read(self._element, ax.kAXSelectedTextAttribute)
         return isinstance(selection, str) and "".join(_editor_text(selection).split()) == "".join(
             _editor_text(expected).split()
@@ -329,8 +325,8 @@ class EditableField:
 
     def _select_web_text(self, expected: str) -> None:
         self._check_unchanged(expected)
-        press_command_key(0, self._pid)  # A
-        deadline = time.monotonic() + 0.45
+        press_command_key(0, self._pid)
+        deadline = time.monotonic() + 1.0
         while not self._web_text_selected(expected):
             if time.monotonic() >= deadline:
                 raise RuntimeError("Веб-редактор не выделил весь текст поля.")
@@ -367,8 +363,7 @@ class EditableField:
         return restored is not None and _editor_text(restored) == _editor_text(self.text)
 
     def _wait_for_change(self, previous: str, *, stable_for: float = 0.075) -> str | None:
-        # Browser renderers can acknowledge the AX request before updating the field.
-        deadline = time.monotonic() + 0.60
+        deadline = time.monotonic() + 1.5
         last_value, stable_since = None, time.monotonic()
         while True:
             current = self._value()

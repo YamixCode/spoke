@@ -368,7 +368,7 @@ class Engine:
             self.notify("Spoke", self.last_error)
         except Exception as error:
             self._audit("field.error", error=type(error).__name__, stage=stage)
-            logger.warning("Не удалось оформить текст поля")
+            logger.warning("Не удалось оформить текст поля", exc_info=True)
             self.last_error = "Не удалось оформить текст поля. Исходный текст сохранён."
             self.notify("Spoke", self.last_error)
         finally:

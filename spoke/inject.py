@@ -185,8 +185,8 @@ def copy_from_application(pid: int, validate) -> str | None:
     validate()
     if board.changeCount() != initial_count:
         raise RuntimeError("Буфер обмена изменился. Повторите оформление текста.")
-    press_command_key(8, pid)  # C
-    deadline = time.monotonic() + 0.35
+    press_command_key(8, pid)
+    deadline = time.monotonic() + 1.0
     while time.monotonic() < deadline:
         copied_count = board.changeCount()
         if copied_count != initial_count:

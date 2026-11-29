@@ -128,8 +128,9 @@ def test_format_field_sends_cleaned_draft_once_and_preserves_facts(monkeypatch):
         return "Позвонить Ире к 16:30. Проверить 24 заявки."
 
     monkeypatch.setattr(cloud, "_format_text", format_text)
-    assert cloud.format_field(original, ("Ира",)) == "позвонить Ире в 15:30.\n\nПроверить 24 заявки."
-    assert len(received) == 1
+    with pytest.raises(RuntimeError, match="оставлено без изменений"):
+        cloud.format_field(original, ("Ира",))
+    assert received == [("позвонить Ире в 15:30.\n\nПроверить 24 заявки.", "configured", ("Ира",))]
 
 
 def test_cleanup_handles_recorded_speech_artifacts():
@@ -167,6 +168,13 @@ def test_format_field_rejects_a_blank_model_response(monkeypatch):
     monkeypatch.setattr(cloud, "_format_text", lambda *args, **kwargs: " \n ")
     with pytest.raises(RuntimeError, match="пустой ответ"):
         cloud.format_field("Позвонить Ире в 15:30.", ())
+
+
+def test_format_field_leaves_field_untouched_when_haiku_changes_meaning(monkeypatch):
+    monkeypatch.setattr(cloud, "keychain_read", lambda _provider: "configured")
+    monkeypatch.setattr(cloud, "_format_text", lambda *args, **kwargs: "Не звонить Ире.")
+    with pytest.raises(RuntimeError, match="оставлено без изменений"):
+        cloud.format_field("Позвонить Ире.", ())
 
 
 def test_cut_off_words_from_scribe_do_not_leave_dashes():

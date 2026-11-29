@@ -183,7 +183,7 @@ def format_field(text: str, vocabulary: tuple[str, ...], *, audit=None) -> str:
     if reason == "empty":
         raise RuntimeError("Haiku вернул пустой ответ. Исходный текст сохранён.")
     if reason:
-        return raw
+        raise RuntimeError("Haiku изменил смысл текста, поэтому поле оставлено без изменений.")
     return edited
 
 
