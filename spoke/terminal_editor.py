@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import socket
 import sys
@@ -15,6 +16,8 @@ LIMIT = 20_000
 
 
 def surface_id(value):
+    if re.fullmatch(r"local-ttys\d+", value):
+        return value
     return str(UUID(value)).lower()
 
 
@@ -46,11 +49,14 @@ def editor(arguments):
 def main(arguments):
     shell = arguments[0:1] == ["--zle"]
     ack = arguments == ["--confirm"]
-    if not shell and not ack and (len(arguments) != 1 or not os.environ.get("CMUX_SURFACE_ID")):
+    surface = os.environ.get("CMUX_SURFACE_ID") or os.environ.get("SPOKE_TERMINAL_SURFACE")
+    if not shell and not ack and (len(arguments) != 1 or not surface):
         editor(arguments)
+    if not surface:
+        return 1
     with socket.socket(socket.AF_UNIX) as connection:
         try:
-            connection.connect(socket_path(os.environ["CMUX_SURFACE_ID"]))
+            connection.connect(socket_path(surface))
         except (ConnectionError, FileNotFoundError):
             if not shell and not ack:
                 editor(arguments)
@@ -81,5 +87,6 @@ def main(arguments):
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Spoke: редактор не сработал: {error}", file=sys.stderr)
         sys.exit(1)

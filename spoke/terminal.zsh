@@ -1,4 +1,11 @@
-[[ -o interactive && -n ${CMUX_SURFACE_ID:-} && -n ${TTY:-} ]] || return 0
+[[ -o interactive && -n ${TTY:-} ]] || return 0
+if [[ -n ${CMUX_SURFACE_ID:-} ]]; then
+    export SPOKE_TERMINAL_SURFACE="${CMUX_SURFACE_ID:l}"
+elif [[ ${TERM_PROGRAM:-} == Apple_Terminal && ${TTY:t} == ttys<-> ]]; then
+    export SPOKE_TERMINAL_SURFACE="local-${TTY:t}"
+else
+    return 0
+fi
 _spoke_dir="$HOME/.config/spoke/terminal"
 [[ -x "$_spoke_dir/editor" ]] || return 0
 if [[ "$EDITOR" != "$_spoke_dir/editor" ]]; then
@@ -6,7 +13,7 @@ if [[ "$EDITOR" != "$_spoke_dir/editor" ]]; then
 fi
 export EDITOR="$_spoke_dir/editor" VISUAL="$_spoke_dir/editor"
 _spoke_register_terminal() {
-    (umask 077; print -r -- "$$ ${TTY:t} ${1:-prompt}" >| "$_spoke_dir/${CMUX_SURFACE_ID:l}.tty")
+    (umask 077; print -r -- "$$ ${TTY:t} ${1:-prompt}" >| "$_spoke_dir/$SPOKE_TERMINAL_SURFACE.tty")
 }
 autoload -Uz add-zsh-hook
 _spoke_busy() { _spoke_register_terminal busy }

@@ -24,6 +24,7 @@ OPTIONS = {
         "LSUIElement": True,
         "LSMinimumSystemVersion": "26.0",
         "NSMicrophoneUsageDescription": "Spoke записывает вашу речь для диктовки. При выборе облачного режима звук отправляется в ElevenLabs для распознавания.",
+        "NSAppleEventsUsageDescription": "Spoke определяет активную вкладку Terminal, чтобы оформить её текущий черновик.",
     },
 }
 

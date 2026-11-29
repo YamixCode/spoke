@@ -1,4 +1,4 @@
-"""Format the current cmux line editor buffer without accessing scrollback."""
+"""Format the current terminal draft through its registered editor."""
 from __future__ import annotations
 
 import contextlib
@@ -18,11 +18,22 @@ CMUX = "/Applications/cmux.app/Contents/Resources/bin/cmux"
 
 
 def _cmux(*arguments):
-    result = subprocess.run([CMUX, *arguments], capture_output=True, text=True, timeout=3)
-    if result.returncode and ("Access denied" in result.stderr or "Доступ запрещён" in result.stderr):
+    result = subprocess.run([CMUX, *arguments], capture_output=True, timeout=3)
+    error = result.stderr.decode("utf-8", errors="replace")
+    if result.returncode and ("Access denied" in error or "Доступ запрещён" in error):
         raise RuntimeError("cmux разрешает доступ только своим процессам. Запустите Spoke из cmux.")
-    result.check_returncode()
-    return result.stdout
+    if result.returncode:
+        raise RuntimeError(f"cmux не выполнил {arguments[0]} (код {result.returncode}).")
+    if arguments[0] == "send-key":
+        return ""
+    return _decode_cmux(result.stdout, arguments[0])
+
+
+def _decode_cmux(data: bytes, operation: str) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise RuntimeError(f"cmux вернул повреждённый UTF-8 ({operation}, байт {error.start}).") from error
 
 
 def focused_surface():
@@ -35,8 +46,11 @@ def _editor_kind(surface):
         registered, tty, phase = (ROOT / (surface + ".tty")).read_text().split()
         if not registered.isdecimal() or not re.fullmatch(r"ttys\d+", tty):
             raise ValueError()
+        if surface.startswith("local-") and surface != f"local-{tty}":
+            raise ValueError()
         records = subprocess.run(["/bin/ps", "-t", tty, "-o", "pid=,ppid=,pgid=,tpgid=,comm="],
-                                 capture_output=True, text=True, check=True, timeout=2).stdout
+                                 capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
+                                 check=True, timeout=2).stdout
         rows = [line.split(None, 4) for line in records.splitlines()]
         parents = {row[0]: row[1] for row in rows}
         for pid, _, group, foreground, command in rows:
@@ -47,45 +61,77 @@ def _editor_kind(surface):
                 ancestor = parents[ancestor]
             name = Path(command).name.lstrip("-")
             if ancestor == registered and (pid == registered and name == "zsh" and phase == "prompt" or name in ("codex", "claude")):
+                if name != "zsh" and not _uses_spoke_editor(pid):
+                    break
                 return "zsh" if name == "zsh" else "editor"
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    raise RuntimeError("Для этой программы cmux не предоставляет редактируемый ввод. Для строки zsh подключите интеграцию Spoke.")
+    raise RuntimeError("Для этой вкладки не подключён редактор Spoke. Откройте новую вкладку zsh с интеграцией Spoke.")
+
+
+def _uses_spoke_editor(pid):
+    variables = subprocess.run(
+        ["/bin/ps", "eww", "-p", str(pid), "-o", "command="],
+        capture_output=True, timeout=2, check=True).stdout.split()
+    editor = os.fsencode(ROOT / "editor")
+    return b"VISUAL=" + editor in variables and b"EDITOR=" + editor in variables
+
+
+def _apple_terminal_target():
+    script = 'tell application id "com.apple.Terminal" to return tty of selected tab of front window'
+    try:
+        result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, timeout=8)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("Terminal не ответил. Проверьте запрос на доступ в разделе «Автоматизация».") from error
+    if result.returncode and b"-1743" in result.stderr:
+        raise RuntimeError("Разрешите Spoke доступ к Terminal в «Конфиденциальность и безопасность → Автоматизация».")
+    tty = Path(os.fsdecode(result.stdout.strip())).name
+    if result.returncode or not re.fullmatch(r"ttys\d+", tty):
+        raise RuntimeError("Terminal не сообщил активную вкладку.")
+    return "Terminal", f"local-{tty}"
+
+
+def capture_apple_terminal(pid, is_focused):
+    from Quartz import (CGEventCreateKeyboardEvent, CGEventPostToPid, CGEventSetFlags,
+                        CGEventSetIntegerValueField, kCGEventFlagMaskControl, kCGEventSourceUserData)
+    from spoke.keys import REPLAY_MARKER
+
+    if not any(ROOT.glob("local-ttys*.tty")):
+        raise RuntimeError("Для оформления в Terminal.app откройте новую вкладку zsh с интеграцией Spoke.")
+
+    def send_key(target, key):
+        if not is_focused() or _apple_terminal_target() != target:
+            raise RuntimeError("Вкладка Terminal изменилась. Оформление остановлено.")
+        for pressed in (True, False):
+            event = CGEventCreateKeyboardEvent(None, {"ctrl+x": 7, "ctrl+g": 5}[key], pressed)
+            CGEventSetFlags(event, kCGEventFlagMaskControl)
+            CGEventSetIntegerValueField(event, kCGEventSourceUserData, REPLAY_MARKER)
+            CGEventPostToPid(pid, event)
+
+    if not is_focused():
+        raise RuntimeError("Поставьте курсор в строку ввода Terminal.")
+    return TerminalField.capture(is_focused, identify=_apple_terminal_target, send_key=send_key)
 
 
 def capture_terminal(is_focused):
-    from spoke.live_prompt import LivePrompt, target_process
-
-    target = focused_surface()
-    if target is None or not is_focused():
+    if not is_focused():
         raise RuntimeError("Поставьте курсор в строку ввода cmux.")
-    process = target_process(target)
-    if process[1] in ("claude", "codex"):
-        field = LivePrompt(target, is_focused, process)
-        field.validate()
-        if field.rpc("surface.input_state").get("state") != "draft":
-            raise RuntimeError("Поставьте курсор в непустой черновик терминала.")
-        if (ROOT / (target[1] + ".tty")).is_file():
-            variables = subprocess.run(
-                ["/bin/ps", "eww", "-p", str(process[0]), "-o", "command="],
-                capture_output=True, timeout=2, check=True).stdout.split()
-            editor = os.fsencode(ROOT / "editor")
-            if b"VISUAL=" + editor in variables and b"EDITOR=" + editor in variables:
-                return TerminalField.capture(is_focused, target)
-        return LivePrompt.capture(target, is_focused, process)
-    return TerminalField.capture(is_focused, target)
+    return TerminalField.capture(is_focused)
 
 
 class TerminalField:
     @classmethod
-    def capture(cls, is_focused, target=None):
-        target = target or focused_surface()
+    def capture(cls, is_focused, target=None, *, identify=None, send_key=None):
+        identify = identify or focused_surface
+        target = target or identify()
         if target is None:
             raise RuntimeError("Поставьте курсор в строку ввода cmux.")
-        workspace, surface = target
+        _, surface = target
         kind = _editor_kind(surface)
         field = cls()
         field._target, field._is_focused, field._kind = target, is_focused, kind
+        field._identify = identify
+        field._send_key = send_key or _send_cmux_key
         field._stack = contextlib.ExitStack()
         try:
             path = Path(socket_path(surface))
@@ -102,10 +148,9 @@ class TerminalField:
             listener.settimeout(4)
             field._listener = listener
             field._validate()
-            destination = ("--workspace", workspace, "--surface", surface)
             if kind == "zsh":
-                _cmux("send-key", *destination, "ctrl+x")
-            _cmux("send-key", *destination, "ctrl+g")
+                field._send_key(target, "ctrl+x")
+            field._send_key(target, "ctrl+g")
             connection, _ = listener.accept()
             field._connection = field._stack.enter_context(connection)
             connection.settimeout(5)
@@ -125,7 +170,7 @@ class TerminalField:
             raise
 
     def _validate(self):
-        if not self._is_focused() or focused_surface() != self._target:
+        if not self._is_focused() or self._identify() != self._target:
             raise RuntimeError("Вкладка терминала изменилась. Оформление остановлено.")
 
     def replace(self, text):
@@ -140,10 +185,10 @@ class TerminalField:
             self._stream.read(1)
             time.sleep(0.15)
             self._validate()
-            workspace, surface = self._target
+            _, surface = self._target
             if _editor_kind(surface) != "editor":
                 raise RuntimeError("Программа терминала изменилась во время оформления.")
-            _cmux("send-key", "--workspace", workspace, "--surface", surface, "ctrl+g")
+            self._send_key(self._target, "ctrl+g")
             connection, _ = self._listener.accept()
             with connection, connection.makefile("rb") as stream:
                 connection.settimeout(3)
@@ -162,6 +207,10 @@ class TerminalField:
 
     def close(self):
         self._stack.close()
+
+
+def _send_cmux_key(target, key):
+    _cmux("send-key", "--workspace", target[0], "--surface", target[1], key)
 
 
 def install_integration():
