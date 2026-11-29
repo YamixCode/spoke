@@ -24,9 +24,8 @@ OPTIONS = {
         "LSUIElement": True,
         "LSMinimumSystemVersion": "26.0",
         "NSMicrophoneUsageDescription": "Spoke записывает вашу речь для диктовки. При выборе облачного режима звук отправляется в ElevenLabs для распознавания.",
-        "NSAppleEventsUsageDescription": "Spoke определяет активную вкладку Terminal, чтобы оформить её текущий черновик.",
     },
 }
 
-setup(app=["spoke_main.py"], name="Spoke", data_files=[("terminal", ["spoke/terminal.zsh", "spoke/terminal_editor.py"])],
+setup(app=["spoke_main.py"], name="Spoke",
       options={"py2app": OPTIONS}, setup_requires=["py2app"])

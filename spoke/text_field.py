@@ -16,6 +16,7 @@ logger = logging.getLogger("spoke")
 
 TERMINALS = ("com.cmuxterm.app", "com.apple.Terminal", "com.googlecode.iterm2",
              "com.mitchellh.ghostty", "dev.warp.Warp-Stable")
+TERMINAL_UNSUPPORTED = "В терминале оформление текста не поддерживается."
 
 
 def _read(element, name):
@@ -167,14 +168,9 @@ class EditableField:
         if element is not None and (_read(element, ax.kAXSubroleAttribute) == ax.kAXSecureTextFieldSubrole
                                     or _read(element, "AXProtectedContent") is True):
             raise RuntimeError("Текущее поле не поддерживает оформление текста.")
-        if bundle == "com.cmuxterm.app" and (
-                element is None or (_read(element, ax.kAXRoleAttribute) == ax.kAXTextAreaRole
-                                    and not _web_editor(element))):
-            from spoke.terminal import capture_terminal
-            return capture_terminal(lambda: _frontmost_pid() == pid)
-        if bundle == "com.apple.Terminal":
-            from spoke.terminal import capture_apple_terminal
-            return capture_apple_terminal(pid, lambda: _frontmost_pid() == pid)
+        if bundle in TERMINALS and (element is None or (_read(element, ax.kAXRoleAttribute) == ax.kAXTextAreaRole
+                                                        and not _web_editor(element))):
+            raise RuntimeError(TERMINAL_UNSUPPORTED)
         if element is None:
             raise RuntimeError("Поставьте курсор в редактируемое текстовое поле.")
         if _frontmost_pid() != pid:
@@ -189,9 +185,6 @@ class EditableField:
         range_writable = _writable(element, ax.kAXSelectedTextRangeAttribute)
         value_writable = _writable(element, ax.kAXValueAttribute)
         selection_writable = range_writable and _writable(element, ax.kAXSelectedTextAttribute)
-        if bundle in TERMINALS and role == ax.kAXTextAreaRole and not _web_editor(element) and not (
-                value_writable and selection_writable):
-            raise RuntimeError("Терминал не предоставил редактируемый черновик.")
         if not (value_writable or selection_writable):
             raise RuntimeError("Приложение не разрешает Spoke заменить текст в этом поле.")
         text = _read(element, ax.kAXValueAttribute)

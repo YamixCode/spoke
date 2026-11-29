@@ -341,12 +341,6 @@ def setup_logging() -> None:
 
 def run() -> None:
     setup_logging()
-    if (Path.home() / ".config/spoke/terminal/init.zsh").is_file():
-        try:
-            from spoke.terminal import install_integration
-            install_integration()
-        except OSError:
-            logging.getLogger("spoke").exception("Не удалось обновить интеграцию cmux")
     config = cfg.load()
     config.apply_app_defaults()
     if not cfg.CONFIG_PATH.exists():
