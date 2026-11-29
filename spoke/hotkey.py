@@ -6,10 +6,12 @@ Ctrl нужен и для обычных сочетаний (Ctrl+C), поэто
 `tick()` зовут часто (раз в 20 мс), время можно подменить в тестах."""
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from typing import Callable
 
+logger = logging.getLogger("spoke")
 IDLE, PENDING, RECORDING, BLOCKED, LOCKED, RELEASING = "idle", "pending", "recording", "blocked", "locked", "releasing"
 
 
@@ -77,6 +79,7 @@ class HoldGate:
                 self._last_tap = self.clock()
                 if self.on_reformat is not None:
                     self._taps += 1
+                    logger.info("Короткое нажатие %d", self._taps)
                     if self._taps == 3:
                         self._clear_taps()
                         self.on_reformat()

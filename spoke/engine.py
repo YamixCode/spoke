@@ -258,6 +258,7 @@ class Engine:
                                               c.chunk_max_seconds, c.chunk_pause_seconds, c.silence_rms).start()
 
     def _start_locked(self) -> None:
+        logger.info("Двойное нажатие: постоянная запись, состояние %s", self.state)
         self.locked = True
         self._start()
         if self.state != RECORDING:
@@ -323,8 +324,12 @@ class Engine:
         self._jobs.put(partial(self.process, audio, session, target=frontmost_app()))
 
     def _start_field_formatting(self) -> None:
+        logger.info("Тройное нажатие: состояние %s, режим %s, приложение %s", self.state,
+                    self.config.dictation_mode, frontmost_app().get("bundle"))
+        self._audit("field.trigger", state=self.state, app=frontmost_app())
         with self._state_lock:
             if self.state != IDLE:
+                self._busy_notice()
                 return
             if self.config.dictation_mode != "cloud":
                 self.notify("Spoke", "Оформление поля через Haiku доступно в облачном режиме.")
