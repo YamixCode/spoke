@@ -13,6 +13,7 @@ from spoke.keys import Shortcut, valid_shortcut
 
 DATA_DIR = Path.home() / "Library" / "Application Support" / "Spoke"
 HISTORY_FILE = DATA_DIR / "history.jsonl"
+DICTATION_LOG = DATA_DIR / "dictation-diagnostics.jsonl"
 RECOVERY_FILE = DATA_DIR / "recovery" / "recording.pcm"
 CONFIG_PATH = Path(os.environ.get("SPOKE_CONFIG") or Path.home() / ".config" / "spoke" / "config.json")
 LEGACY_CONFIG_PATH = Path.home() / ".config" / "localflow" / "config.json"
@@ -28,7 +29,7 @@ class Config:
     hold_ms: int = 250
     sounds: bool = False
     restore_clipboard: bool = True
-    trailing_space: bool = False
+    trailing_space: bool = True
     min_seconds: float = 0.4
     max_seconds: int = 180
     silence_rms: float = 0.004
@@ -38,11 +39,11 @@ class Config:
     chunk_pause_seconds: float = 0.6
     check_updates_on_start: bool = True
     save_history: bool = True
+    dictation_diagnostics: bool = False
     history_size: int = 15
     double_tap_ms: int = 400
     locked_max_seconds: int = 1800
     auto_space: bool = True
-    join_window_seconds: float = 90.0
     overlay_bottom_margin: float = 14.0
     overlay: bool = True
     overlay_size: int = 60

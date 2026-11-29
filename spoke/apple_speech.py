@@ -21,6 +21,7 @@ class AppleTranscriber:
     def __init__(self, cleanup=None):
         self.cleanup = cleanup
         self._locale = ""
+        self.audit = None
 
     def warm_up(self) -> None:
         if not available():
@@ -52,6 +53,8 @@ class AppleTranscriber:
                 text = self._call("spoke_apple_transcribe", *arguments)
             else:
                 text = call_json_cancellable("spoke_apple_transcribe_cancellable", cancelled, *arguments)["text"]
+        if self.audit is not None:
+            self.audit("apple.transcript", text=text)
         return self.cleanup.process(text) if self.cleanup is not None else text
 
     @staticmethod
