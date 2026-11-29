@@ -51,7 +51,7 @@ def make(audio, text="Привет, мир.", config=None):
 
 def test_speech_is_transcribed_and_pasted_with_vocabulary():
     engine, pasted = make(speech(), config=cfg.Config(sounds=False, vocabulary=["Пётр"]))
-    assert engine.process(speech()) == "Привет, мир." and pasted == [("Привет, мир.", True, False)]
+    assert engine.process(speech()) == "Привет, мир." and pasted == [("Привет, мир. ", True, False)]
     assert engine.transcriber.calls == [(int(1.5 * SAMPLE_RATE), ["Пётр"])]
     assert engine.state == IDLE and engine.last_text == "Привет, мир."
 
@@ -67,7 +67,8 @@ def test_errors_do_not_kill_the_engine_and_are_reported():
     engine, _ = make(None)
     engine.notify = lambda title, text: notes.append(text)
     engine.paste = lambda *a: (_ for _ in ()).throw(RuntimeError("нет доступа"))
-    assert engine.process(speech()) == "" and engine.last_error == "нет доступа" and notes and engine.state == IDLE
+    assert engine.process(speech()) == "" and "нет доступа" in engine.last_error and notes and engine.state == IDLE
+    assert list(engine.history) == ["Привет, мир."]
     engine.paste = lambda *a: None
     assert engine.process(speech()) == "Привет, мир." and engine.last_error == ""
 
@@ -146,25 +147,40 @@ def test_engine_uses_apple_with_cleanup_even_if_legacy_config_selected_whisper(t
     engine = Engine(cfg.load(config_file), recorder=FakeRecorder(speech()), paste=lambda t, r, s: pasted.append(t))
     assert engine.transcriber is transcriber and cleanups == [engine.cleanup]
     assert engine.process(speech()) == "Диктовка macOS."
-    assert pasted == ["Диктовка macOS."]
+    assert pasted == ["Диктовка macOS. "]
 
 
-def test_consecutive_pastes_are_separated_by_space_but_first_is_not():
-    engine, pasted = make(speech(), text="Первая фраза.")
+def test_consecutive_pastes_are_separated_only_inside_existing_text(monkeypatch):
+    from spoke import engine as engine_module
+
+    engine, pasted = make(speech(), text="Первая фраза.", config=cfg.Config(sounds=False, trailing_space=False))
+    previous = iter(("", ".", "", "\n", " "))
+    monkeypatch.setattr(engine_module, "preceding_character", lambda: next(previous))
     engine.process(speech())
-    engine.process(speech())
-    assert [p[0] for p in pasted] == ["Первая фраза.", " Первая фраза."]
+    for _ in range(4):
+        engine.process(speech())
+    assert [p[0] for p in pasted] == [
+        "Первая фраза.", " Первая фраза.", "Первая фраза.", "Первая фраза.", "Первая фраза.",
+    ]
 
 
-def test_no_space_after_long_pause_or_when_disabled():
-    engine, pasted = make(speech(), text="Текст.", config=cfg.Config(sounds=False, join_window_seconds=0.0))
+def test_no_space_when_disabled(monkeypatch):
+    from spoke import engine as engine_module
+    monkeypatch.setattr(engine_module, "preceding_character", lambda: ".")
+    engine, pasted = make(speech(), text="Текст.", config=cfg.Config(sounds=False, auto_space=False, trailing_space=False))
     engine.process(speech())
     engine.process(speech())
     assert [p[0] for p in pasted] == ["Текст.", "Текст."]
-    engine, pasted = make(speech(), text="Текст.", config=cfg.Config(sounds=False, auto_space=False))
+
+
+def test_consecutive_dictation_has_one_separator_without_caret_context(monkeypatch):
+    from spoke import engine as engine_module
+    monkeypatch.setattr(engine_module, "preceding_character", lambda: pytest.fail("Caret lookup is not needed"))
+    engine, pasted = make(speech(), text="Что там?  ")
     engine.process(speech())
+    engine.transcriber.text = "Сделай файл."
     engine.process(speech())
-    assert [p[0] for p in pasted] == ["Текст.", "Текст."]
+    assert "".join(p[0] for p in pasted) == "Что там? Сделай файл. "
 
 
 def test_locked_recording_is_finished_or_cancelled_from_overlay_buttons():
@@ -222,3 +238,62 @@ def test_set_option_parses_values_from_the_settings_window():
     for key, text in (("hotkey", "nonsense"), ("unknown", "1")):
         with pytest.raises(KeyError):
             cfg.set_option(config, key, text)
+
+
+def wait_idle(engine):
+    deadline = time.monotonic() + 5
+    while engine.state != IDLE and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert engine.state == IDLE
+
+
+def test_hotkey_while_busy_tells_the_user_instead_of_dropping_silently():
+    notes = []
+    engine, _ = make(speech())
+    wait_idle(engine)
+    engine.notify = lambda title, text: notes.append(text)
+    engine.state = engine_module.WORKING
+    engine._start()
+    assert engine.recorder.started == 0 and "предыдущую диктовку" in notes[0]
+
+
+def test_unclaimed_paste_is_reported_and_text_kept():
+    notes = []
+    engine, _ = make(speech())
+    wait_idle(engine)
+    engine.notify = lambda title, text: notes.append(text)
+    engine.paste = lambda *a: {"result": "unclaimed"}
+    assert engine.process(speech()) == "" and "⌘V" in notes[0]
+    assert list(engine.history) == ["Привет, мир."] and engine.state == IDLE
+
+
+def test_other_key_during_recording_cancels_with_a_notice():
+    notes = []
+    engine, _ = make(speech())
+    wait_idle(engine)
+    engine.notify = lambda title, text: notes.append(text)
+    engine._start()
+    engine.gate.state = "recording"
+    engine.gate.key_down("char")
+    assert engine.state == IDLE and engine.recorder.cancelled == 1 and "другая клавиша" in notes[0]
+
+
+def test_paste_last_shortcut_does_not_hold_the_state_lock_while_pasting():
+    engine, _ = make(speech())
+    wait_idle(engine)
+    engine.history.appendleft("Последнее")
+    free = []
+
+    def paste(*_args):
+        def try_lock():
+            acquired = engine._state_lock.acquire(timeout=0.5)
+            free.append(acquired)
+            if acquired:
+                engine._state_lock.release()
+        probe = threading.Thread(target=try_lock)
+        probe.start()
+        probe.join()
+        return {"result": "pasted"}
+    engine.paste = paste
+    engine._paste_last_shortcut()
+    assert free == [True]

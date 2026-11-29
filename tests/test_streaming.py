@@ -93,7 +93,7 @@ def test_short_dictation_without_pauses_is_a_single_transcription_and_engine_wir
     deadline = time.time() + 3
     while not pasted and time.time() < deadline:
         time.sleep(0.02)
-    assert pasted == ["Привет, мир."] and len(transcriber.calls) == 1
+    assert pasted == ["Привет, мир. "] and len(transcriber.calls) == 1
 
 
 def test_cancel_stops_the_background_thread():

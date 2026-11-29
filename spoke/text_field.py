@@ -12,6 +12,12 @@ from pathlib import Path
 from spoke.config import DATA_DIR
 from spoke.inject import copy_from_application, paste_into_application, press_command_key
 
+logger = logging.getLogger("spoke")
+
+TERMINALS = ("com.cmuxterm.app", "com.apple.Terminal", "com.googlecode.iterm2",
+             "com.mitchellh.ghostty", "dev.warp.Warp-Stable")
+TERMINAL_UNSUPPORTED = "В терминале оформление текста не поддерживается."
+
 
 def _read(element, name):
     import ApplicationServices as ax
@@ -33,17 +39,76 @@ def _frontmost_application():
     return NSWorkspace.sharedWorkspace().frontmostApplication()
 
 
+def frontmost_app() -> dict:
+    """Bundle id and pid of the focused application for diagnostics."""
+    try:
+        application = _frontmost_application()
+    except Exception:
+        logger.debug("Не удалось определить активное приложение", exc_info=True)
+        return {}
+    if application is None:
+        return {}
+    return {"bundle": str(application.bundleIdentifier() or ""), "pid": int(application.processIdentifier())}
+
+
 def _frontmost_pid() -> int | None:
     application = _frontmost_application()
     return application.processIdentifier() if application is not None else None
+
+
+def preceding_character() -> str | None:
+    import ApplicationServices as ax
+    from CoreFoundation import CFEqual
+
+    application = _frontmost_application()
+    if application is None or not ax.AXIsProcessTrusted():
+        return None
+    pid = application.processIdentifier()
+    app = ax.AXUIElementCreateApplication(pid)
+    ax.AXUIElementSetMessagingTimeout(app, 0.15)
+    _read(app, ax.kAXRoleAttribute)
+    element = _read(app, ax.kAXFocusedUIElementAttribute)
+    if element is None:
+        return None
+    ax.AXUIElementSetMessagingTimeout(element, 0.15)
+    role = _read(element, ax.kAXRoleAttribute)
+    if (role not in (ax.kAXTextAreaRole, ax.kAXTextFieldRole)
+            or _read(element, ax.kAXSubroleAttribute) == ax.kAXSecureTextFieldSubrole
+            or _read(element, "AXProtectedContent") is True):
+        return None
+    bundle = application.bundleIdentifier()
+    if role == ax.kAXTextAreaRole and bundle in TERMINALS and not _web_editor(element):
+        return None
+    selected = _read(element, ax.kAXSelectedTextRangeAttribute)
+    if selected is None:
+        return None
+    valid, bounds = ax.AXValueGetValue(selected, ax.kAXValueCFRangeType, None)
+    if not valid or bounds[0] < 0:
+        return None
+    if bounds[0] == 0:
+        return ""
+    offset = 2 * bounds[0]
+    text = _read(element, ax.kAXValueAttribute)
+    if not isinstance(text, str):
+        return None
+    visible_text = text.encode("utf-16-le")
+    if offset > len(visible_text) or _frontmost_pid() != pid:
+        return None
+    focused = _read(app, ax.kAXFocusedUIElementAttribute)
+    if focused is None or not CFEqual(focused, element):
+        return None
+    return visible_text[max(0, offset - 4):offset].decode("utf-16-le", errors="ignore")[-1:]
 
 
 def _editor_text(text: str) -> str:
     return unicodedata.normalize("NFC", text).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
 
 
+def _web_editor_text(text: str) -> str:
+    return _editor_text(text).rstrip(" \t\n")
+
+
 def _paste_chunks(text: str, limit: int = 2500):
-    # Keep long pastes below limits that can turn them into attachments.
     start = 0
     while len(text) - start > limit:
         end = start + limit
@@ -90,7 +155,6 @@ class EditableField:
             raise RuntimeError("Поставьте курсор в текстовое поле другого приложения.")
         app = ax.AXUIElementCreateApplication(pid)
         ax.AXUIElementSetMessagingTimeout(app, 0.35)
-        # Reading the app role activates basic accessibility in Chromium.
         _read(app, ax.kAXRoleAttribute)
         element = _read(app, ax.kAXFocusedUIElementAttribute)
         for _ in range(4):
@@ -102,11 +166,9 @@ class EditableField:
         if element is not None and (_read(element, ax.kAXSubroleAttribute) == ax.kAXSecureTextFieldSubrole
                                     or _read(element, "AXProtectedContent") is True):
             raise RuntimeError("Текущее поле не поддерживает оформление текста.")
-        if bundle == "com.cmuxterm.app" and (
-                element is None or (_read(element, ax.kAXRoleAttribute) == ax.kAXTextAreaRole
-                                    and not _web_editor(element))):
-            from spoke.terminal import capture_terminal
-            return capture_terminal(lambda: _frontmost_pid() == pid)
+        if bundle in TERMINALS and (element is None or (_read(element, ax.kAXRoleAttribute) == ax.kAXTextAreaRole
+                                                        and not _web_editor(element))):
+            raise RuntimeError(TERMINAL_UNSUPPORTED)
         if element is None:
             raise RuntimeError("Поставьте курсор в редактируемое текстовое поле.")
         if _frontmost_pid() != pid:
@@ -119,8 +181,6 @@ class EditableField:
                 or _read(element, "AXProtectedContent") is True):
             raise RuntimeError("Текущее поле не поддерживает оформление текста.")
         range_writable = _writable(element, ax.kAXSelectedTextRangeAttribute)
-        if bundle in ("com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable") and role == ax.kAXTextAreaRole:
-            raise RuntimeError("Для оформления строки терминала используйте интеграцию cmux.")
         value_writable = _writable(element, ax.kAXValueAttribute)
         selection_writable = range_writable and _writable(element, ax.kAXSelectedTextAttribute)
         if not (value_writable or selection_writable):
@@ -154,7 +214,8 @@ class EditableField:
         self._check_unchanged()
         if not text.strip():
             raise RuntimeError("Получен пустой ответ. Исходный текст сохранён.")
-        if _editor_text(text) == _editor_text(self.text):
+        normalize = _web_editor_text if self._web else _editor_text
+        if normalize(text) == normalize(self.text):
             return False
         if self._role == ax.kAXTextFieldRole and ("\n" in text or "\r" in text):
             raise RuntimeError("Для оформления с абзацами нужно многострочное поле.")
@@ -240,7 +301,6 @@ class EditableField:
                     raise RuntimeError("Веб-редактор не подтвердил вставку.")
                 before = inserted
                 caret = _read(self._element, ax.kAXSelectedTextRangeAttribute)
-            # A web editor can briefly expose pasted text before rerendering its field.
             pasted = time.monotonic()
             final = self._wait_for_change(self.text, stable_for=0.40)
             if final is None:
@@ -258,7 +318,6 @@ class EditableField:
     def _web_text_selected(self, expected: str) -> bool:
         import ApplicationServices as ax
 
-        # Chromium can omit paragraph separators from the accessibility selection.
         selection = _read(self._element, ax.kAXSelectedTextAttribute)
         return isinstance(selection, str) and "".join(_editor_text(selection).split()) == "".join(
             _editor_text(expected).split()
@@ -266,8 +325,8 @@ class EditableField:
 
     def _select_web_text(self, expected: str) -> None:
         self._check_unchanged(expected)
-        press_command_key(0, self._pid)  # A
-        deadline = time.monotonic() + 0.45
+        press_command_key(0, self._pid)
+        deadline = time.monotonic() + 1.0
         while not self._web_text_selected(expected):
             if time.monotonic() >= deadline:
                 raise RuntimeError("Веб-редактор не выделил весь текст поля.")
@@ -278,7 +337,7 @@ class EditableField:
         import ApplicationServices as ax
 
         observed = expected if observed is None else observed
-        original = _editor_text(self.text).strip()
+        original = _web_editor_text(self.text)
 
         def validate() -> None:
             self._check_unchanged(observed)
@@ -288,8 +347,8 @@ class EditableField:
         try:
             self._select_web_text(observed)
             copied = copy_from_application(self._pid, validate)
-            copied_text = _editor_text(copied).strip() if copied else ""
-            if not copied_text or copied_text == original or copied_text != _editor_text(expected).strip():
+            copied_text = _web_editor_text(copied) if copied else ""
+            if not copied_text.strip() or copied_text == original or copied_text != _web_editor_text(expected):
                 raise RuntimeError("Веб-редактор не подтвердил текст после вставки.")
         finally:
             if caret is not None and self._is_focused() and self._value() == observed:
@@ -304,8 +363,7 @@ class EditableField:
         return restored is not None and _editor_text(restored) == _editor_text(self.text)
 
     def _wait_for_change(self, previous: str, *, stable_for: float = 0.075) -> str | None:
-        # Browser renderers can acknowledge the AX request before updating the field.
-        deadline = time.monotonic() + 0.60
+        deadline = time.monotonic() + 1.5
         last_value, stable_since = None, time.monotonic()
         while True:
             current = self._value()

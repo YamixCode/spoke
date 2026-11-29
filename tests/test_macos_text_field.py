@@ -25,3 +25,13 @@ def test_native_text_view_accepts_complete_multiline_replacement(monkeypatch):
     expected = "Одна мысль.\n\nИ другая."
     field._replace_native(expected)
     assert str(view.string()) == expected
+
+
+def test_web_field_skips_replacement_when_only_trailing_space_changes(monkeypatch):
+    import ApplicationServices as ax
+
+    monkeypatch.setattr(text_field.EditableField, "_check_unchanged", lambda self: None)
+    monkeypatch.setattr(text_field.EditableField, "_paste_in_web_editor",
+                        lambda *_: pytest.fail("Trailing space must not trigger a web paste"))
+    field = text_field.EditableField(None, 1, None, ax.kAXTextAreaRole, "Вопрос? ", True)
+    assert field.replace("Вопрос?") is False

@@ -56,6 +56,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def _http_error(error: urllib.error.HTTPError, authorized: bool) -> UpdateError:
     if error.code in (401, 403) and authorized:
         return UpdateError("GitHub отклонил токен или исчерпан лимит запросов")
+    if error.code == 403 and (error.headers or {}).get("X-RateLimit-Remaining") == "0":
+        return UpdateError("GitHub временно ограничил число запросов. Попробуйте позже")
     if error.code in (404, 401, 403):
         return UpdateError("Релизы не найдены: репозиторий закрыт, нужен токен GitHub в настройках")
     return UpdateError(f"GitHub ответил ошибкой {error.code}")
@@ -215,5 +217,6 @@ def restart() -> bool:
     if not resources:
         return False
     bundle = Path(resources).parents[1]
-    subprocess.Popen(["/bin/sh", "-c", f"sleep 1.5; open -a '{bundle}'"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.Popen(["/bin/sh", "-c", 'sleep 1.5; open -a "$1"', "spoke-restart", str(bundle)], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return True

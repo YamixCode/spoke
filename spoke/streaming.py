@@ -1,11 +1,14 @@
 """Распознаёт готовые фрагменты в фоне и обрабатывает хвост по окончании записи."""
 from __future__ import annotations
 
+import logging
 import threading
 
 import numpy as np
 
 from spoke.transcribe import SAMPLE_RATE
+
+logger = logging.getLogger("spoke")
 
 FRAME = int(0.02 * SAMPLE_RATE)
 GUARD = int(0.15 * SAMPLE_RATE)
@@ -90,6 +93,7 @@ class StreamSession:
                         self.parts.append(text)
                 self.cut += point
             except Exception:
+                logger.exception("Фоновое распознавание остановлено, хвост распознаётся целиком")
                 return
 
     def finish(self, audio: np.ndarray) -> str:
