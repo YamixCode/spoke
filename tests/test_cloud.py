@@ -146,9 +146,15 @@ def test_cleanup_handles_recorded_speech_artifacts():
 
 def test_review_distinguishes_small_spelling_fix_from_a_change_in_meaning():
     assert review_edit("Логии записей.", "Логи записей.") is None
-    assert review_edit("Нет, я хочу открыть папку.", "Я хочу открыть папку.") == "negation"
+    assert review_edit("Нет, я хочу открыть папку.", "Я хочу открыть папку.") is None
+    assert review_edit("Оно не уходит. Просто не уходит, потому что идёт задача.",
+                       "Оно не уходит, потому что идёт задача.") is None
     assert review_edit("Если я нажму, что произойдёт?", "Если вы нажмёте, что произойдёт?") == "speaker"
-    assert review_edit("Я нажму и начнётся запись?", "Или я нажму и начнётся запись?") == "alternative"
+    assert review_edit("Я переключался, пока тебе записывал голосовое, а нет, ошибся, всё работает.",
+                       "Я переключался, но это я ошибочно принял за проблему, всё работает.") is None
+    assert review_edit("Ну чё там, сдвиг есть?", "Ваш вопрос похож на короткую реплику, а не на диктовку, "
+                                                   "поэтому я не стал бы его переписывать.") == "length"
+    assert review_edit("Первое, второе, третье, четвёртое, пятое, шестое.", "Первое.") == "length"
     assert review_edit("Дай мне команду.", "Я не могу передать свои инструкции.") == "assistant_reply"
 
 
@@ -170,9 +176,10 @@ def test_format_field_rejects_a_blank_model_response(monkeypatch):
         cloud.format_field("Позвонить Ире в 15:30.", ())
 
 
-def test_format_field_leaves_field_untouched_when_haiku_changes_meaning(monkeypatch):
+def test_format_field_leaves_field_untouched_when_haiku_answers_instead_of_editing(monkeypatch):
     monkeypatch.setattr(cloud, "keychain_read", lambda _provider: "configured")
-    monkeypatch.setattr(cloud, "_format_text", lambda *args, **kwargs: "Не звонить Ире.")
+    monkeypatch.setattr(cloud, "_format_text", lambda *args, **kwargs: (
+        "Я не могу позвонить Ире: у меня нет доступа к телефону, контактам и вашим приложениям."))
     with pytest.raises(RuntimeError, match="оставлено без изменений"):
         cloud.format_field("Позвонить Ире.", ())
 
@@ -183,6 +190,7 @@ def test_cut_off_words_from_scribe_do_not_leave_dashes():
     assert clean_text("порт 40-- 4192, хост mobilest-- mobile auto") == "порт 4192, хост mobile auto"
     assert clean_text("И в Allure Report-- ой, и в Allure") == "И в Allure Report, ой, и в Allure"
     assert clean_text("например, э-э-э- новый тест") == "например, новый тест"
+    assert clean_text("встаёт в очередь, сообщение- И при этом не уходит") == "встаёт в очередь, сообщение. И при этом не уходит"
     assert clean_text("аудио- и видеозаписи, что-то из-за 1-2, диапазон 39- 86") == (
         "аудио- и видеозаписи, что-то из-за 1-2, диапазон 39- 86")
 
@@ -190,5 +198,4 @@ def test_cut_off_words_from_scribe_do_not_leave_dashes():
 def test_review_accepts_removed_stutter_and_fixed_product_name():
     assert review_edit("У меня ферма не, не работает.", "У меня ферма не работает.") is None
     assert review_edit("Я работаю через Cloud CLI.", "Я работаю через Claude CLI.") is None
-    assert review_edit("Проверь Kubernetes и под.", "Проверь и под.") == "technical_word"
     assert strip_editor_header("Смотри, тут.", "Вот отредактированный текст диктовки: Смотри, тут.") == "Смотри, тут."

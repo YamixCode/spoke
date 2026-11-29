@@ -1,6 +1,5 @@
 """Normalize speech artifacts and check that editorial changes preserve the draft."""
 
-from collections import Counter
 from difflib import SequenceMatcher
 import re
 
@@ -61,7 +60,6 @@ _REPLY = re.compile(r"^(?:у меня нет (?:прямого )?доступа|
                     r"(?:пожалуйста,\s*)?(?:пришли(?:те)?|отправь(?:те)?|предоставь(?:те)?)\s+(?:мне\s+)?(?:сам\s+)?текст)\b",
                     re.IGNORECASE)
 _NUMBERS = re.compile(r"\d+(?:[.:,/-]\d+)*")
-_NEGATIONS = {"нет", "не", "ни", "no", "not", "never"}
 _FIRST = {"я", "мне", "меня", "мной", "мой", "моя", "мы", "нам", "нас", "наш", "i", "me", "my", "we", "our"}
 _SECOND = {"ты", "тебе", "тебя", "тобой", "твой", "вы", "вас", "вам", "вами", "ваш", "you", "your"}
 
@@ -95,7 +93,7 @@ def _cut_words(text: str) -> str:
         if following is None:
             return fragment
         word = following.group()
-        if _SUSPENDED_HYPHEN.fullmatch(word):
+        if _SUSPENDED_HYPHEN.fullmatch(word) and word.islower() and len(fragment) <= 7:
             return match.group()
         if fragment.isdigit() != word.isdigit():
             return match.group()
@@ -167,34 +165,16 @@ def review_edit(source: str, edited: str) -> str | None:
         return "literal"
     before = re.findall(r"\w+", source.casefold())
     after = re.findall(r"\w+", edited.casefold())
-    spoken = [word for index, word in enumerate(before) if index == 0 or word != before[index - 1]]
-    if Counter(w for w in spoken if w in _NEGATIONS) != Counter(w for w in after if w in _NEGATIONS):
-        return "negation"
-    if spoken.count("или") != after.count("или") or spoken.count("or") != after.count("or"):
-        return "alternative"
-    if "?" in source and "?" not in edited:
-        return "question"
-    alignment = SequenceMatcher(None, before, after, autojunk=False)
-    differences = []
-    for operation, i, j, k, end in alignment.get_opcodes():
-        if operation == "equal":
-            continue
-        old, new = before[i:j], after[k:end]
-        if (set(old) & _FIRST and set(new) & _SECOND) or (set(old) & _SECOND and set(new) & _FIRST):
-            return "speaker"
-        differences.append((old, new))
-    typo_only = all(len(old) == len(new) and all(
-        min(len(a), len(b)) >= 4 and SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.8
-        for a, b in zip(old, new)
-    ) for old, new in differences)
-    if not typo_only and alignment.ratio() < (0.8 if len(before) <= 4 else 0.68):
-        return "similarity"
-    if not 0.7 * len(before) <= len(after) <= 1.25 * len(before) + 1:
+    if len(after) > 1.4 * len(before) + 3:
         return "length"
-    if re.search(r"[а-яё]", source.casefold()):
-        added = [w for w in after if w.isascii() and w.isalpha() and w not in before]
-        for word in before:
-            if word.isascii() and word.isalpha() and word not in after and not any(
-                    SequenceMatcher(None, word, other, autojunk=False).ratio() >= 0.7 for other in added):
-                return "technical_word"
+    if len(after) < 0.4 * len(before):
+        return "length"
+    alignment = SequenceMatcher(None, before, after, autojunk=False)
+    for operation, i, j, k, end in alignment.get_opcodes():
+        old, new = before[i:j], after[k:end]
+        if operation == "replace" and max(len(old), len(new)) <= 3 and (
+                set(old) & _FIRST and set(new) & _SECOND or set(old) & _SECOND and set(new) & _FIRST):
+            return "speaker"
+    if len(before) > 4 and alignment.ratio() < 0.25:
+        return "similarity"
     return None
